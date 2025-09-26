@@ -1,0 +1,100 @@
+name: Safe RDP Setup with Allowed IP (Secrets)
+on:
+  workflow_dispatch:
+
+jobs:
+  safe-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # قراءة القيم من Secrets (تضمّنها كـ Secrets في repo settings)
+      RDP_ALLOWED_IP: ${{ secrets.RDP_ALLOWED_IP }}
+      RDP_USERNAME:   ${{ secrets.RDP_USERNAME }}
+      RDP_PASSWORD:   ${{ secrets.RDP_PASSWORD }}
+    steps:
+      - name: Validate inputs (quick)
+        run: |
+          if (-not $env:RDP_ALLOWED_IP) { Write-Error "RDP_ALLOWED_IP not set in repo secrets."; exit 1 }
+          if (-not $env:RDP_USERNAME) { Write-Error "RDP_USERNAME not set in repo secrets."; exit 1 }
+          if (-not $env:RDP_PASSWORD) { Write-Error "RDP_PASSWORD not set in repo secrets."; exit 1 }
+          # basic IP format check (IPv4)
+          if ($env:RDP_ALLOWED_IP -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
+            Write-Error "RDP_ALLOWED_IP does not look like an IPv4 address: $env:RDP_ALLOWED_IP"; exit 1
+          }
+          Write-Host "Inputs validated (IP provided)."
+
+      - name: Enable RDP (keep NLA enabled)
+        run: |
+          Write-Host "Enabling RDP (fDenyTSConnections = 0) and keeping NLA enabled for safety..."
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -Force
+          Restart-Service -Name TermService -Force
+
+      - name: Create or update ephemeral local user (no output)
+        run: |
+          $username = $env:RDP_USERNAME
+          $passwordPlain = $env:RDP_PASSWORD
+          if (-not $username -or -not $passwordPlain) { Write-Error "Missing username/password"; exit 1 }
+          $securePass = ConvertTo-SecureString $passwordPlain -AsPlainText -Force
+          if (-not (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name $username -Password $securePass -FullName "GH RDP User" -Description "Ephemeral user for RDP tests" -PasswordNeverExpires:$false
+            Write-Host "Created local user (hidden)."
+          } else {
+            # If user exists, set password to supplied secret (do not print)
+            $u = Get-LocalUser -Name $username
+            $u | Set-LocalUser -Password $securePass
+            Write-Host "Updated existing local user password (hidden)."
+          }
+          # Add to Remote Desktop Users (not Administrators)
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
+
+      - name: Configure firewall to allow RDP only from allowed IP
+        run: |
+          $ruleName = "Allow RDP from allowed IP (Workflow)"
+          # Remove existing same-named rule if present
+          Try { Get-NetFirewallRule -DisplayName $ruleName -ErrorAction Stop | Remove-NetFirewallRule -Confirm:$false } Catch {}
+          # Create rule allowing TCP 3389 from the provided IP only
+          New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -RemoteAddress $env:RDP_ALLOWED_IP
+          Write-Host "Firewall rule created to allow RDP only from $env:RDP_ALLOWED_IP"
+
+      - name: Verify local RDP listener and firewall rule existence
+        run: |
+          $listening = Get-NetTCPConnection -LocalPort 3389 -ErrorAction SilentlyContinue
+          if (-not $listening) { Write-Warning "No TCP listener on port 3389 detected (service may be starting)."}
+          else { Write-Host "RDP TCP listener present." }
+          $rule = Get-NetFirewallRule -DisplayName "Allow RDP from allowed IP (Workflow)" -ErrorAction SilentlyContinue
+          if (-not $rule) { Write-Error "Firewall rule not found."; exit 1 }
+          Write-Host "Firewall rule confirmed."
+
+      - name: Optional - run tests (placeholder)
+        run: |
+          Write-Host "Place your automated tests that require RDP here."
+          # Note: From the runner itself, you can test connecting to the allowed IP only if it's the runner IP.
+          # External connectivity cannot be verified from here.
+
+      - name: Output ephemeral access hint (DO NOT print password)
+        run: |
+          Write-Host "RDP access allowed from IP: $env:RDP_ALLOWED_IP"
+          Write-Host "Username: $env:RDP_USERNAME"
+          Write-Host "Password: (kept secret in repo secrets; not printed here)"
+          Write-Host "Remember: do NOT share credentials in logs."
+
+      - name: Clean up ephemeral user and firewall rule (always)
+        if: always()
+        run: |
+          $username = $env:RDP_USERNAME
+          $ruleName = "Allow RDP from allowed IP (Workflow)"
+          Try {
+            if ($username -and (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) {
+              Remove-LocalUser -Name $username -ErrorAction Stop
+              Write-Host "Removed user $username"
+            }
+          } Catch { Write-Warning "Could not remove user: $_" }
+          Try {
+            Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -Confirm:$false
+            Write-Host "Removed firewall rule $ruleName"
+          } Catch { Write-Warning "Could not remove firewall rule: $_" }
+          # Optionally disable RDP again
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 1 -Force
+          Restart-Service -Name TermService -Force
+          Write-Host "Cleanup finished."
